@@ -1,0 +1,341 @@
+# Hunters AI Log Destination Template
+# Deploy from the management account into all member accounts in the organization
+
+AWSTemplateFormatVersion: 2010-09-09
+Description: >-
+  AMS pattern amsCWLogsToS3:
+  CloudWatch Logs subscription stack for AMS App accounts.
+  Creates a Lambda Function to subscribe CloudWatch Log Groups to Kinesis Firehose Streams
+  for forwarding to S3.
+
+#### CloudFormation interface metadata
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      -
+        Label:
+          default: "Common Parameters"
+        Parameters:
+          - SubscribeExistingLogGroups
+          - DestinationAccountId
+      -
+        Label:
+          default: "Standard CloudWatch Logs subscription"
+        Parameters:
+          - CWLDestinationARN
+
+    ParameterLabels:
+      DestinationAccountId:
+        default: "Logging Account ID"
+      CWLDestinationARN:
+        default: "Log Destination ARN for standard CloudWatch Log Groups subscription"
+      SubscribeExistingLogGroups:
+        default: "Subscribe existing matching Log Groups"
+
+#### Template Conditions
+Conditions:
+  SubscribeExistingLogGroups: !Equals [!Ref SubscribeExistingLogGroups, yes]
+
+Parameters:
+  DestinationAccountId:
+    Description: 'Account ID where amspattern-amsCWLogsAggregationToS3 stack is deployed'
+    Type: String
+    AllowedPattern: '[0-9]+'
+
+  SubscribeExistingLogGroups:
+    Description: 'Do you want Lambda to subscribe existing Log Groups matching all LogGroup? If not, only future created matching Log Groups will be subscribed'
+    Type: String
+    AllowedValues:
+      - yes
+      - no
+    Default: yes
+
+  CWLDestinationARN:
+    Description: ARN of CloudWatch Log Destination from a LogDestinationStack e.g. arn:aws:logs:<region>:<account-id>:destination:CWLogsToS3
+    Type: String
+
+Resources:
+  CWLogGroupSubscribePolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      Description: IAM Policy for Lambda Function that will subscribe CloudWatch Log Groups to CW Destination in another account
+      Path: /
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action:
+              - logs:DescribeLogGroups
+              - logs:DescribeSubscriptionFilters
+              - logs:ListTagsLogGroup
+            Resource: '*'
+          - Effect: Allow
+            Action:
+              - logs:PutSubscriptionFilter
+              - logs:DeleteSubscriptionFilter
+            Resource:
+              - Fn::Sub: arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:*
+              - Fn::Sub: arn:${AWS::Partition}:logs:*:${DestinationAccountId}:destination:*
+          - Effect: Allow
+            Action:
+              - ssm:GetParameter
+            Resource:
+              - Fn::Sub: arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/CWLPrefixListParameter-*
+              - Fn::Sub: arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/CWLDestinationParameter-*
+
+  CWLogGroupSubscribeRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Path: /
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole'
+        - !Ref CWLogGroupSubscribePolicy
+      Tags:
+        - Key: AppName
+          Value: amsCWLogsAggregationToSplunk
+        - Key: Name
+          Value: amspattern-cwl-log-group-subscribe-lambda-role
+
+  CWLogGroupValidatorPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      Description: IAM Policy for CloudWatch Logs service to validate the sender account has permission to create a subscription using AWS Org ID
+      Path: /
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Action:
+              - logs:PutLogEvents
+            Resource:
+              - !Sub arn:${AWS::Partition}:logs:*:*:log-group:/aws/lambda/AMS*
+              - !Sub arn:${AWS::Partition}:logs:*:*:log-group:/aws/lambda/Ams*
+              - !Sub arn:${AWS::Partition}:logs:*:*:log-group:/aws/lambda/Mc*
+              - !Sub arn:${AWS::Partition}:logs:*:*:log-group:/aws/lambda/mc*
+              - !Sub arn:${AWS::Partition}:logs:*:*:log-group:/aws/lambda/AWSManagedServices*
+              - !Sub arn:${AWS::Partition}:logs:*:*:log-group:/aws/vpcflow/vpc-*
+            Effect: Deny
+            Sid: ProtectAMSLogResources
+
+  CWLogGroupValidatorRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service:
+                Fn::Sub: logs.${AWS::Region}.amazonaws.com
+            Action: sts:AssumeRole
+      Path: /
+      ManagedPolicyArns:
+        - !Ref CWLogGroupValidatorPolicy
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole'
+      Tags:
+        - Key: AppName
+          Value: amsCWLogsAggregationToSplunk
+        - Key: Name
+          Value: amspattern-cwl-log-group-subscribe-validator-role
+
+  #### Lambda Function
+  LogGroupSubscribeLambda:
+    Type: AWS::Lambda::Function
+    Properties:
+      ReservedConcurrentExecutions: 100
+      Handler: index.lambda_handler
+      Runtime: python3.11
+      ##### IAM Role for putting log subscriptions
+      Role: !GetAtt CWLogGroupSubscribeRole.Arn
+      Timeout: 900
+      Code:
+        ZipFile: !Sub |
+          import boto3
+          import boto3
+          import cfnresponse
+
+          # Create clients
+          cwl_client = boto3.client('logs')
+
+          filter_name = '${AWS::StackName}'
+
+          def lambda_handler(event, context):
+              print(event)
+              # Handle invocations from Events or CFN service
+
+              if event.get('detail'):
+                  # Assume EventBridge
+                  handle_event_invoke(event)
+
+              elif event.get('RequestType'):
+                  # Assume CFN
+                  handle_cfn_invoke(event, context)
+
+          def handle_event_invoke(event):
+              # Get log group name from request parameters of new log group event
+              if event['detail']['eventName'] == 'CreateLogGroup':
+                  log_group_name = event['detail']['requestParameters']['logGroupName']
+                  print(f"Inspecting request parameters for '{log_group_name}'")
+                  if log_group_name: subscribe_new_log_group(log_group_name)
+
+          def handle_cfn_invoke(event, context):
+              # CFN handling logic
+              if event['RequestType'] in ['Create','Update'] and event['ResourceProperties']['SubscribeExistingLogGroups']:
+                  subscribe_existing_log_groups(event, context)
+              else:
+                  if event['RequestType'] in ['Delete']:
+                      print(event)
+                      delete_sub_existing_group(event, context, filter_name)
+                      cfnresponse.send(event, context, cfnresponse.SUCCESS, {'Response': 'Deleted subscription filter from all all_groups as stack is deleted'})
+
+          def add_sub_existing_group(filter_name, destination_arn):
+
+              # Executes if SubscribeExistingLogGroups=true
+              paginator = cwl_client.get_paginator('describe_log_groups')
+              for response in paginator.paginate():
+                  for log_group in response['logGroups']:
+                      log_group_name = log_group['logGroupName']
+                      filters = cwl_client.describe_subscription_filters(logGroupName=log_group_name)
+                      if len(filters['subscriptionFilters']) >= 2:
+                          response = f"Skipped '{log_group_name}' log group due to existing subscription filter. Cannot add more than 2 subscription filter to a CloudWatch Log Group"
+                          print(response)
+                      else:
+                          cwl_client.put_subscription_filter(
+                              logGroupName=log_group_name,
+                              filterName=filter_name,
+                              filterPattern='',
+                              destinationArn=destination_arn,
+                              roleArn='arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${CWLogGroupValidatorRole}'
+                          )
+                          response = f"Added subscription filter to Log Group: '{log_group_name}'"
+                          print(response)
+
+          def delete_sub_existing_group(event, context, filter_name):
+
+              # Executes if SubscribeExistingLogGroups=true
+              paginator = cwl_client.get_paginator('describe_log_groups')
+              for response in paginator.paginate():
+                  for log_group in response['logGroups']:
+                      log_group_name = log_group['logGroupName']
+                      try:
+                        cwl_client.delete_subscription_filter(
+                                logGroupName=log_group_name,
+                                filterName=filter_name
+                            )
+                        response = f"Deleted subscription filter to Log Group: '{log_group_name}'"
+                        print(response)
+                      except Exception as error:
+                        print(f'{repr(error)}: could not delete subscription filter for log group: {log_group_name}.')
+
+          def subscribe_existing_log_groups(event, context):
+              try:
+                  # LogGroupPrefixList subscribe
+                  destination_arn = '${CWLDestinationARN}'
+                  subscribe_existing_log_group = '${SubscribeExistingLogGroups}'
+                  if subscribe_existing_log_group:
+                      add_sub_existing_group(filter_name, destination_arn)
+                      cfnresponse.send(event, context, cfnresponse.SUCCESS, {'Response': 'Subscribing existing Log Groups succeeded.'})
+                  else:
+                      cfnresponse.send(event, context, cfnresponse.SUCCESS, {'Response': 'No actions taken due to SubscribeExistingLogGroups = no.'})
+              except Exception as error:
+                  print(f'{repr(error)}: could not subscribe existing log groups.')
+                  cfnresponse.send(event, context, cfnresponse.FAILED, {'Response': 'Subscribing existing Log Groups failed.'})
+
+          def subscribe_new_log_group(log_group_name):
+              destination_arn = '${CWLDestinationARN}'
+
+              print(f"New log group created: '{log_group_name}'. Adding subscription filter: '{destination_arn}'.")
+              cwl_client.put_subscription_filter(
+                      logGroupName=log_group_name,
+                      filterName=filter_name,
+                      filterPattern='',
+                      destinationArn=destination_arn,
+                      roleArn='arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${CWLogGroupValidatorRole}'
+              )
+
+  ### Lambda Monitoring
+  CWLogGroupSubscribeLambdaAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      ComparisonOperator: LessThanThreshold
+      EvaluationPeriods: 3
+      Threshold: 100
+      AlarmDescription: "Error count and success rate is not 100(%)"
+      # TreatMissingData: breaching
+      Metrics:
+        - Id: errors
+          ReturnData: false
+          MetricStat:
+            Period: 300
+            Stat: "Sum"
+            Metric:
+              Namespace: "AWS/Lambda"
+              MetricName: "Errors"
+              Dimensions:
+              - Name: FunctionName
+                Value: !Ref LogGroupSubscribeLambda
+        - Id: invocations
+          ReturnData: false
+          MetricStat:
+            Period: 300
+            Stat: "Sum"
+            Metric:
+              Namespace: "AWS/Lambda"
+              MetricName: "Invocations"
+              Dimensions:
+              - Name: FunctionName
+                Value: !Ref LogGroupSubscribeLambda
+        - Expression: "100 - 100 * errors / MAX([errors, invocations])"
+          Id: availability
+          Label: "Success rate (%)"
+
+  ### Lambda Resource Policy
+  # Grants other AWS services permission to invoke the lambda
+  LambdaPermissionForCFNInvokeFunction:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !GetAtt 'LogGroupSubscribeLambda.Arn'
+      Principal: cloudformation.amazonaws.com
+      SourceArn: !Ref AWS::StackId
+
+  LambdaPermissionForEventBridgeInvokeFunction:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !GetAtt 'LogGroupSubscribeLambda.Arn'
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt EventRuleNewLogGroupCreated.Arn
+
+  # Invoke function once to subscribe existing Log Groups matching criteria
+  CustomInvokeLambdaSubscribeExistingLogGroups:
+    Type: Custom::InvokeLogGroupSubscribeLambda
+    DependsOn:
+      - LambdaPermissionForCFNInvokeFunction
+    Condition: SubscribeExistingLogGroups
+    Properties:
+      ServiceToken: !GetAtt LogGroupSubscribeLambda.Arn
+      SubscribeExistingLogGroups: 'True'
+
+  # Invoke function every time a new log group is created
+  EventRuleNewLogGroupCreated:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: Event rule for identifying new CloudWatch Logs log groups and calling Lambda to add new subscription filters
+      EventPattern: '{"source":["aws.logs"],"detail-type":["AWS API Call via CloudTrail"],"detail":{"eventSource":["logs.amazonaws.com"],"eventName":["CreateLogGroup"]}}'
+      State: ENABLED
+      Targets:
+        -
+          Arn: !GetAtt 'LogGroupSubscribeLambda.Arn'
+          Id: add_new_subscription
+
+Outputs:
+  SubscribeLogGroupLambdaARN:
+    Description: Lambda function ARN
+    Value: !GetAtt LogGroupSubscribeLambda.Arn

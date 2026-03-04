@@ -1,0 +1,263 @@
+# Hunters AI Log Collector Template
+# Deploy in the central logging account
+# Note: Update {*} to * while reusing the template
+
+AWSTemplateFormatVersion: '2010-09-09'
+Description: CloudFormation template to create Kinesis Data Stream, Firehose, and S3 bucket for log storage
+Parameters:
+  BucketName:
+    Type: String
+    Description: Name of the S3 bucket to store logs
+  LogsPrefix:
+    Type: String
+    Description: Prefix for the S3 bucket to store logs
+  OrgId:
+    Type: String
+    Description: Organization ID for the organization.
+  KMSKeyARN:
+    Type: String
+    Description: ARN of the KMS key used to encrypt the data
+  CreateNewBucket:
+    Type: String
+    AllowedValues:
+      - 'true'
+      - 'false'
+    Default: 'true'
+    Description: Set to false if you want to use an existing bucket
+Conditions:
+  ShouldCreateBucket: !Equals
+    - !Ref CreateNewBucket
+    - 'true'
+
+Resources:
+  LogBucket:
+    Type: AWS::S3::Bucket
+    Condition: ShouldCreateBucket
+    Properties:
+      BucketName: !Ref BucketName
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  BucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    DependsOn:
+      - LogBucket
+    Condition: ShouldCreateBucket
+    Properties:
+      Bucket: !Ref LogBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowFirehoseAccess
+            Effect: Allow
+            Principal:
+              Service: firehose.amazonaws.com
+            Action:
+              - s3:AbortMultipartUpload
+              - s3:GetBucketLocation
+              - s3:GetObject
+              - s3:ListBucket
+              - s3:ListBucketMultipartUploads
+              - s3:PutObject
+              - s3:PutObjectAcl
+              - s3:GetBucketAcl
+            Resource:
+              - !Sub arn:aws:s3:::${BucketName}/{*}
+              - !Sub arn:aws:s3:::${BucketName}
+
+  KinesisDataStream:
+    Type: AWS::Kinesis::Stream
+    Properties:
+      Name: CWLogCollectorDataStream
+      StreamModeDetails:
+        StreamMode: PROVISIONED
+      ShardCount: 1
+      RetentionPeriodHours: 24
+      StreamEncryption:
+        EncryptionType: KMS
+        KeyId: !Ref KMSKeyARN
+      Tags:
+        - Key: Environment
+          Value: CW-Logs-Collector
+  KinesisShardUsageAlarm:
+    Type: AWS::CloudWatch::Alarm
+    DependsOn:
+      - KinesisDataStream
+    Properties:
+      AlarmName: SIEM-KinesisShardUsageAlarm
+      AlarmDescription: Alarm if shard usage exceeds 80%
+      MetricName: IncomingBytes
+      Namespace: AWS/Kinesis
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 2
+      Threshold: 2359296
+      ComparisonOperator: GreaterThanThreshold
+      Dimensions:
+        - Name: StreamName
+          Value: !Ref KinesisDataStream
+  FirehoseDeliveryRole:
+    Type: AWS::IAM::Role
+    DependsOn:
+      - KinesisDataStream
+    Properties:
+      RoleName: SIEM-FirehoseDeliveryRole
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: firehose.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: FirehoseS3Policy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:AbortMultipartUpload
+                  - s3:GetBucketLocation
+                  - s3:GetObject
+                  - s3:ListBucket
+                  - s3:ListBucketMultipartUploads
+                  - s3:PutObject
+                Resource:
+                  - !Sub arn:aws:s3:::${BucketName}
+                  - !Join
+                    - ''
+                    - - !Sub arn:aws:s3:::${BucketName}
+                      - /{*}
+        - PolicyName: FirehoseKinesisPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - kinesis:DescribeStream
+                  - kinesis:GetShardIterator
+                  - kinesis:GetRecords
+                  - kinesis:ListShards
+                Resource: !GetAtt KinesisDataStream.Arn
+              - Effect: Allow
+                Action:
+                  - kms:Decrypt
+                  - kms:GenerateDataKey
+                Resource: !Ref KMSKeyARN
+              - Effect: Allow
+                Action:
+                  - logs:PutLogEvents
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                Resource: !Sub arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/KinesisFirehose/{*}
+              - Effect: Allow
+                Action:
+                  - lambda:InvokeFunction
+                  - lambda:GetFunctionConfiguration
+                Resource:
+                  - !Sub 'arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:SIEM_CWToS3_LogTransformation:$LATEST'
+
+  KinesisStreamRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: SIEM-KinesisStreamRole
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: !Sub logs.${AWS::Region}.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: Kinesis
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - kinesis:ListShards
+                  - kinesis:PutRecord
+                  - kinesis:PutRecords
+                Resource:
+                  - !GetAtt KinesisDataStream.Arn
+              - Effect: Allow
+                Action:
+                  - kms:Decrypt
+                  - kms:GenerateDataKey
+                  - kms:ReEncryptTo
+                  - kms:GenerateDataKeyWithoutPlaintext
+                  - kms:GenerateDataKeyPairWithoutPlaintext
+                  - kms:GenerateDataKeyPair
+                  - kms:ReEncryptFrom
+                Resource: !Ref KMSKeyARN
+  CWLogDestination:
+    Type: AWS::Logs::Destination
+    DependsOn:
+      - KinesisDataStream
+      - KinesisStreamRole
+    Properties:
+      DestinationName: CWLogsToS3
+      RoleArn: !GetAtt KinesisStreamRole.Arn
+      TargetArn: !GetAtt KinesisDataStream.Arn
+      DestinationPolicy: !Sub |
+        {
+        "Version" : "2012-10-17",
+        "Statement" : [
+        {
+            "Sid" : "",
+            "Effect" : "Allow",
+            "Principal" : "*",
+            "Action" : "logs:PutSubscriptionFilter",
+            "Resource" : "arn:aws:logs:${AWS::Region}:${AWS::AccountId}:destination:CWLogsToS3",
+            "Condition": {
+               "StringEquals" : {
+                   "aws:PrincipalOrgID" : "${OrgId}"
+                  }
+              }
+          }
+        ]
+        }
+  FirehoseDeliveryStream:
+    Type: AWS::KinesisFirehose::DeliveryStream
+    DependsOn:
+      - KinesisDataStream
+      - FirehoseDeliveryRole
+    Properties:
+      DeliveryStreamName: CWLogsToS3
+      DeliveryStreamType: KinesisStreamAsSource
+      KinesisStreamSourceConfiguration:
+        KinesisStreamARN: !GetAtt KinesisDataStream.Arn
+        RoleARN: !GetAtt FirehoseDeliveryRole.Arn
+      ExtendedS3DestinationConfiguration:
+        BucketARN: !Sub arn:aws:s3:::${BucketName}
+        FileExtension: .json.gz
+        CompressionFormat: UNCOMPRESSED
+        Prefix: !Ref LogsPrefix
+        RoleARN: !GetAtt FirehoseDeliveryRole.Arn
+        BufferingHints:
+          IntervalInSeconds: 60
+          SizeInMBs: 5
+        CloudWatchLoggingOptions:
+          Enabled: true
+          LogGroupName: /aws/KinesisFirehose/CWLogsToS3
+          LogStreamName: CWLogsToS3
+        EncryptionConfiguration:
+          KMSEncryptionConfig:
+            AWSKMSKeyARN: !Ref KMSKeyARN
+
+Outputs:
+  S3BucketName:
+    Description: Name of the S3 bucket storing logs
+    Value: !Sub arn:aws:s3:::${BucketName}
+  CWLogDestination:
+    Description: Name of the CloudWatch Logs destination
+    Value: !Sub arn:aws:logs:${AWS::Region}:${AWS::AccountId}:destination:CWLogsToS3
+  KinesisDataStreamName:
+    Description: Name of the Kinesis Data Stream
+    Value: !Ref KinesisDataStream
+  FirehoseDeliveryStreamName:
+    Description: Name of the Kinesis Firehose Delivery Stream
+    Value: !Ref FirehoseDeliveryStream
