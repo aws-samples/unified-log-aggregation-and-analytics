@@ -77,6 +77,6 @@ Retain the other default configurations and Create FlowLog.
 
 <https://docs.aws.amazon.com/AmazonCloudWatch/latest/logs/SubscriptionFilters-AccountLevel.html>
 
-Reference Tickets:
+Reference:
 
 <https://docs.hunters.ai/docs/connect-data-through-aws-s3>
